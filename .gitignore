@@ -18,5 +18,13 @@ __pycache__/
 config.toml
 rt.json
 free_rt.json
+.env
+auth.json
+
+# Local service/runtime output
+.codexcont-service/
+*.log
+*.bak-*
+get-pip.py
 
 legacy/

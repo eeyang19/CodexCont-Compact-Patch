@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 
 from starlette.datastructures import Headers
 
-from middleware.app import _make_client, _resolve_upstream_url, _url_is_from_header
+from middleware.app import _copy_response_headers, _make_client, _resolve_upstream_url, _url_is_from_header
 from middleware.codex import (
     continue_call_id,
     is_truncation_pattern,
@@ -404,6 +404,18 @@ def test_header_transparency():
     for dropped in ("host", "content-length", "accept-encoding", "responses-api-base"):
         check(f"hdr drops {dropped}", dropped not in low)
 
+    resp = FakeResp(b"{}")
+    resp.headers = {
+        "content-type": "application/json",
+        "content-encoding": "br",
+        "content-length": "10",
+        "x-request-id": "req_123",
+    }
+    copied = {k.lower(): v for k, v in _copy_response_headers(resp).items()}
+    check("response hdr drops stale content-encoding", "content-encoding" not in copied)
+    check("response hdr drops content-length", "content-length" not in copied)
+    check("response hdr keeps request id", copied.get("x-request-id") == "req_123")
+
 
 # --- upstream URL resolution via Responses-API-Base header ------------------
 
@@ -429,6 +441,14 @@ def test_upstream_url_resolution():
           _resolve_upstream_url(header, _Req({"responses-api-base": "https://low/v1/"})) == "https://low/v1/responses")
     check("header full endpoint left as-is",
           _resolve_upstream_url(header, _Req({"Responses-API-Base": "https://x/v1/responses"})) == "https://x/v1/responses")
+    check("header compact endpoint from base",
+          _resolve_upstream_url(header, with_hdr, "/responses/compact") == "https://override/v1/responses/compact")
+    check("header compact endpoint from responses url",
+          _resolve_upstream_url(header, _Req({"Responses-API-Base": "https://x/v1/responses"}), "/responses/compact")
+          == "https://x/v1/responses/compact")
+    check("header models endpoint from compact url",
+          _resolve_upstream_url(header, _Req({"Responses-API-Base": "https://x/v1/responses/compact"}), "/models")
+          == "https://x/v1/models")
     check("header blank → fallback",
           _resolve_upstream_url(header, _Req({"Responses-API-Base": "   "})) == "https://cfg/responses")
 

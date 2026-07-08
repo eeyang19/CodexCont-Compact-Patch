@@ -8,11 +8,24 @@
 编码代理  ->  CodexCont  ->  Codex / Responses API
 ```
 
+## 补丁状态
+
+这个分支是 `neteroster/CodexCont` 的保守补丁版。它保留原有的 518 折叠机制，并补上 Codex 内置 OpenAI provider 的兼容能力：
+
+- `POST /v1/responses` 仍然走原有的 `518 * n - 2` 续写折叠逻辑。
+- `POST /v1/responses/compact` 原样透传，绝不折叠。
+- `GET /v1/models` 原样透传。
+- 可以在 JSON 检查前解码 zstd/gzip/br 请求体；如果请求体无法检查，会改为原样透传，避免直接破坏 Codex 会话。
+
+这个补丁是 vibe coding 产物。请在重要工作流中使用前自行审查、测试，并承担相应风险。
+
 > **用 AI Agent 安装？** 把 [`INSTALL-GUIDE-AGENT/AGENT.md`](INSTALL-GUIDE-AGENT/AGENT.md) 交给你的 Agent —— 这是一份专为 AI Agent 在你机器上逐步执行而写的安装手册。
 
 ## 免责声明
 
 本项目是对已观察到的 OpenAI Codex 推理截断机制的明确绕过。若使用本中间件的行为被视为滥用、违反服务条款、导致费用异常增加，或造成其他不良后果，均由使用者自行承担责任。
+
+本补丁继承 `neteroster/CodexCont` 的原 MIT License 和版权声明。重新分发修改版时，请保留原始 `LICENSE` 文件和署名。
 
 ## 功能概览
 
@@ -34,6 +47,8 @@
 - `httpx`
 - `starlette`
 - `uvicorn`
+- `zstandard`
+- `brotli`
 
 ## 快速开始
 
@@ -45,9 +60,11 @@ uv run python run.py
 
 `run.py` 会读取本地 `config.toml`；请先从 `config.example.toml` 复制一份，再按需调整。
 
-示例默认服务监听 `127.0.0.1:8787`，接受以下路径的 POST 请求：
+示例默认服务监听 `127.0.0.1:8787`，接受：
 
-- `/v1/responses`
+- `POST /v1/responses`
+- `POST /v1/responses/compact`
+- `GET /v1/models`
 
 也可以直接使用当前虚拟环境运行：
 
@@ -56,15 +73,27 @@ uv run python run.py
 .venv/Scripts/python.exe run.py
 ```
 
+在 Windows 上，本补丁还提供可选的隐藏后台服务脚本：
+
+```powershell
+.\start_latest_hidden.cmd
+.\rollback_service.cmd
+```
+
+`start_latest_hidden.cmd` 会以隐藏后台进程启动本仓库的 `run.py`，把运行日志写到 `.codexcont-service/`，并验证 `/v1/responses` 和 `/v1/responses/compact`。`rollback_service.cmd` 可以重启相邻目录里的原版 `CodexCont`，或使用服务状态文件里记录的回退路径。运行日志和状态文件已被 git 忽略。
+
 ## 将客户端指向代理
 
 把原本的上游接口地址替换为本代理地址即可。
 
-示例：
+如果是 Codex CLI 的内置 OpenAI provider，请保持 provider 为 `openai`，只把内置 provider 的 base URL 指向本代理：
 
-```text
-http://127.0.0.1:8787/v1/responses
+```toml
+model_provider = "openai"
+openai_base_url = "http://127.0.0.1:8787/v1"
 ```
+
+如果你需要 Codex remote compact，不要使用自定义 `[model_providers.codexcont]` provider。Codex remote compact 绑定内置 OpenAI provider，会发送 `POST /responses/compact`；自定义 provider 可能让 Codex 走 local compact。
 
 示例默认配置（`config.example.toml`，复制为 `config.toml` 后使用）为：
 
@@ -82,7 +111,19 @@ mode = "header"
 Responses-API-Base: https://api.openai.com/v1
 ```
 
-中间件会自动追加 `/responses`；如果传入值已经以 `/responses` 结尾，则保持不变。该控制头不会被继续转发到上游。
+中间件会按路由解析上游 endpoint。例如，传入的 base URL 以 `/v1` 结尾时，会根据请求路由分别拼成 `/v1/responses`、`/v1/responses/compact` 或 `/v1/models`。该控制头不会被继续转发到上游。
+
+## Compact 透传
+
+Codex compact 和普通 `/responses` completion 是不同协议路径。Remote compact 会调用 `POST /responses/compact`，并且可能返回带有 encrypted state 的 `compaction_summary` 等 opaque compaction item。因此本代理对 compact 使用绝对 hard bypass：
+
+- 不续写；
+- 不改请求体；
+- 不重写 `include`；
+- 不解析、不裁剪、不格式化 `encrypted_content`；
+- 不重排 function-call 或 transcript。
+
+Compact 路径上，代理只负责忠实转发请求和响应。
 
 ## 鉴权
 
@@ -116,6 +157,8 @@ chatgpt_account_id = ""            # 非空时作为 chatgpt-account-id 发送
 - 使用 `method = "tool_pair"` 时，请求没有声明与 `[continue].continue_tool_name` 同名的真实工具
 
 其他请求会作为普通流式请求透明透传。
+
+折叠逻辑只应用于普通 `POST */responses` 请求。Compact endpoint、模型列表 endpoint 和非 POST 请求都不会折叠。
 
 ## 续写逻辑
 
@@ -160,6 +203,7 @@ uv run python tests/test_middleware.py
 - commentary 和 tool-pair 两种续写 payload
 - header 透明转发
 - 上游 URL 解析
+- compact/model 路由 URL 解析
 - 鉴权安全保护
 - EOF / 上游错误处理
 
@@ -181,6 +225,7 @@ tests/
 
 run.py         # uvicorn 入口
 config.example.toml # 示例运行配置；复制为 config.toml 后本地使用
+start_latest_hidden.cmd / rollback_service.cmd # 可选 Windows 后台启动/回退脚本
 ```
 
 ## 限制
@@ -189,7 +234,12 @@ config.example.toml # 示例运行配置；复制为 config.toml 后本地使用
 - 非流式请求当前会透传，不进行折叠。
 - 截断检测器是针对已观察到的 `518 * n - 2` 指纹设计的。
 - 可选的 `repair_followup = "stateful"` 使用进程内内存状态；多代理实例之间不会共享。
+- 本补丁没有实现 WebSocket bridge。Codex 可能先尝试 WebSocket，收到 405 后回落到 HTTPS/SSE。
 
 ## 致谢
 
-感谢 [LINUX DO](https://linux.do) 社区的相关讨论，没有这些讨论，也就没有本项目。特别感谢 LINUX DO 社区的 @shinorochi 和 @dskdkj 一同明确截断机制和 GPT 的思考模型，感谢 @shinorochi 提出的基于 commentary 输入而非工具调用伪造的更好方案。
+感谢 [`neteroster/CodexCont`](https://github.com/neteroster/CodexCont) 的原始工作。本补丁保留原 MIT License、项目结构和核心续写思路。
+
+感谢 [LINUX DO](https://linux.do) 社区的相关讨论。特别感谢 LINUX DO 社区的 @shinorochi 和 @dskdkj 一同明确截断机制和 GPT 的思考模型，感谢 @shinorochi 提出的基于 commentary 输入而非工具调用伪造的更好方案。
+
+也感谢 Codex 社区围绕 remote compact、`responses/compact`、zstd 请求体和 candy 风格 518 回归测试的验证讨论。本分支里的 compact 路由补丁目标是保真 Codex remote compact，而不是替代它。

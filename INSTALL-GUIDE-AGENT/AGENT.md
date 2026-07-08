@@ -10,6 +10,11 @@ fingerprint and silently asks the model to keep thinking, folding several upstre
 into one clean downstream response. The user runs it locally; their coding agent is then
 pointed at it instead of at the real upstream.
 
+This patch version also treats Codex as a base-url protocol client: ordinary
+`POST /responses` may be folded, while `POST /responses/compact` and `GET /models` are raw
+pass-through. For Codex remote compact, keep `model_provider = "openai"` and use
+`openai_base_url` to point the built-in provider at this proxy.
+
 ---
 
 ## §0 — How to use this runbook (read before doing anything)
@@ -144,9 +149,8 @@ Then write a restore manifest **next to the backup** (not in the repo). Create
 
 - timestamp and OS;
 - exact original paths of every file you backed up;
-- exactly which keys/blocks you are about to add or change in each file (e.g. "added
-  `[model_providers.codexcont]` to `~/.codex/config.toml`; changed top-level
-  `model_provider` from `<old>` to `codexcont`");
+- exactly which keys/blocks you are about to add or change in each file (e.g. changed
+  `openai_base_url` in `~/.codex/config.toml`; kept `model_provider = "openai"`);
 - the restore procedure (copy each `*.bak` back over its original path).
 
 **Verify:** `ls "$BACKUP"` shows the copied configs and `RESTORE.md`. Tell the user where the
@@ -179,7 +183,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 Use this when the user prefers their system/global Python and no virtualenv.
 
 ```bash
-python -m pip install "httpx>=0.27" "starlette>=0.37" "uvicorn>=0.30"
+python -m pip install "httpx>=0.27" "starlette>=0.37" "uvicorn>=0.30" "zstandard>=0.23" "brotli>=1.1"
 # (equivalently: python -m pip install -e .  to install this project and its deps)
 ```
 
@@ -187,10 +191,10 @@ python -m pip install "httpx>=0.27" "starlette>=0.37" "uvicorn>=0.30"
 
 ```bash
 # Method A:
-.venv/bin/python -c "import httpx, starlette, uvicorn; print('ok')"          # macOS/Linux
-.venv/Scripts/python.exe -c "import httpx, starlette, uvicorn; print('ok')"  # Windows
+.venv/bin/python -c "import httpx, starlette, uvicorn, zstandard, brotli; print('ok')"          # macOS/Linux
+.venv/Scripts/python.exe -c "import httpx, starlette, uvicorn, zstandard, brotli; print('ok')"  # Windows
 # Method B:
-python -c "import httpx, starlette, uvicorn; print('ok')"
+python -c "import httpx, starlette, uvicorn, zstandard, brotli; print('ok')"
 ```
 
 Expect `ok`.
@@ -212,9 +216,11 @@ Edit `config.toml` according to the §3.2 answers:
     backend) `chatgpt_account_id`. **Get these values from the user — never invent them.**
 - **`[upstream]`**: keep `url = "https://chatgpt.com/backend-api/codex/responses"` and
   `mode = "header"` for the default ChatGPT backend. For a fixed custom endpoint, set `url`
-  to it (the proxy appends `/responses` unless already present).
+  to its Responses base or endpoint; the proxy resolves `/responses`, `/responses/compact`,
+  and `/models` route-by-route.
 - **`[continue]`**: defaults are good — `enabled = true`, `method = "commentary"`,
-  `truncation_step = 518`, `max_continue = 3`. Leave these unless the user asks otherwise.
+  `truncation_step = 518`, `max_continue = 16`, `max_n = 0`. Leave these unless the user
+  asks otherwise.
 - **`[server]`**: default `127.0.0.1:8787`. Change `port` only if it's already in use.
 
 Show the user the resulting `[auth]`, `[upstream]`, and `[server]` blocks **with any secret
@@ -259,71 +265,47 @@ curl -sS -o /dev/null -w "%{http_code}\n" -X POST \
 A numeric HTTP code (e.g. `400`/`401`/`502` from upstream) = the proxy is up. A connection
 error = it is not running; see §9.
 
+Also probe the Codex base-url routes. `401` is acceptable without real agent auth; `404`
+means this patched app is not loaded:
+
+```bash
+curl -i http://127.0.0.1:8787/v1/models
+curl -i -X POST http://127.0.0.1:8787/v1/responses/compact \
+  -H "Content-Type: application/json" -d '{}'
+```
+
 ---
 
 ## §7 — Point the user's agent(s) at the proxy
 
-The proxy's local endpoint base is `http://127.0.0.1:8787/v1` (clients that speak Responses
-append `/responses` themselves, matching the proxy's listen path `/v1/responses`).
+The proxy's local endpoint base is `http://127.0.0.1:8787/v1`.
 
 ### 7a — Codex (`~/.codex/config.toml`)
 
-> **⚠️ Switching Codex's `model_provider` hides the user's existing conversation history.**
-> Past sessions are grouped per provider, so they stop appearing under a different one — they
-> are **hidden, not deleted** (restoring the original provider in §10 brings the history view
-> back). **Choose the path below by how the user reaches their model today**, to avoid this
-> when possible.
-
-**Case 1 — the user already uses a custom provider** (`model_provider` points at a
-`[model_providers.<id>]` with a third-party `base_url`):
-
-**Change only that provider's `base_url`** to the proxy. Keep the same provider id and the
-same top-level `model_provider` — history stays visible.
+For official Codex / ChatGPT OAuth usage and remote compact, keep the built-in OpenAI
+provider. Do not create `[model_providers.codexcont]`.
 
 ```toml
-[model_providers.<their_existing_id>]
-# name / wire_api / etc. unchanged:
-base_url = "http://127.0.0.1:8787/v1"   # was: https://<their-upstream>/v1
-```
-
-That provider used to reach its upstream directly, so now point the **proxy** at that
-original upstream so it forwards there. In `config.toml`:
-
-```toml
-[upstream]
-url  = "<their old base_url>/responses"   # e.g. https://aihubmix.com/v1/responses
-mode = "fixed"
-```
-
-Record the original `base_url` in `RESTORE.md` (§3.5).
-
-**Case 2 — the user is on official ChatGPT OAuth login (built-in provider):**
-
-Codex's built-in `openai` provider **cannot** be overridden via `[model_providers.openai]`,
-so you must define a **new** provider and switch to it:
-
-```toml
-[model_providers.codexcont]
-name = "CodexCont"
-base_url = "http://127.0.0.1:8787/v1"
-wire_api = "responses"          # REQUIRED — Codex only supports the Responses API
-
-# then, at the TOP LEVEL of the file:
-model_provider = "codexcont"
+model_provider = "openai"
+openai_base_url = "http://127.0.0.1:8787/v1"
 model = "gpt-5.5"               # or whatever model the user runs
 ```
 
-🛑 **Before making this switch, explicitly tell the user it will hide their existing Codex
-conversation history** (hidden, not deleted; the §10 restore brings it back). Proceed only
-with their OK. Keep the proxy `[upstream]` on the default ChatGPT Codex backend — Codex's
-OAuth auth is forwarded by proxy `passthrough`.
+Why: Codex remote compact is tied to the built-in OpenAI provider and uses
+`POST /responses/compact`. A custom provider can make Codex use local compact instead,
+which defeats the purpose of this patch.
+
+If the user already uses a custom provider for a third-party Responses relay, the proxy can
+still be placed in front of that provider by changing the provider's `base_url` to this
+proxy and pointing CodexCont `[upstream]` at the original relay. Warn the user that remote
+compact may not be available in that setup, and the relay must preserve reasoning items.
 
 **Common notes (both cases):**
 
 - Provider config must live in the **user-level** `~/.codex/config.toml`, not a project-local
   one.
-- In proxy `passthrough` mode, Codex's own login (OAuth `auth.json`, or its API key) is
-  forwarded upstream unchanged — don't put a token in the provider block for the OAuth case.
+- `openai_base_url` must be a base URL ending in `/v1`, not `/v1/responses`.
+- In proxy `passthrough` mode, Codex's own login is forwarded upstream unchanged.
 - A relay that needs its key check loosened may require `requires_openai_auth = true` in its
   provider block; not needed for the default ChatGPT backend via passthrough.
 
@@ -370,6 +352,15 @@ confirm the proxy actually folded a round:
 If the agent works but `proxy_rounds` never appears, continuation simply wasn't triggered
 for that prompt (it only fires on the truncation fingerprint) — that's fine. If the agent
 errors, see §9.
+
+For compact, use the Codex UI command:
+
+```text
+/compact
+```
+
+Expected proxy log: `POST /v1/responses/compact` with raw pass-through. It must not enter
+the fold state machine.
 
 ---
 
@@ -423,6 +414,9 @@ create in the `RESTORE.md` manifest from §3.5 so it can be removed on uninstall
 | `uv: command not found` | uv not installed | Install uv (§4) or use Method B. |
 | Port already in use | Another process on 8787 | Change `[server].port` and update the client `base_url` to match. |
 | Higher first-token latency on final answer | Expected — final text is buffered until the round proves it wasn't truncated | Not a bug; document to the user. |
+| `/v1/responses/compact` → 404 | The patched app is not running, or route registration is missing | Restart this patch version and confirm the app routes include `/v1/responses/compact`. |
+| `/compact` logs `POST /v1/responses` | Codex is doing local compact | Keep `model_provider = "openai"` and use `openai_base_url`; do not use custom provider when remote compact is required. |
+| WebSocket `GET /v1/responses` → 405, then HTTPS succeeds | This patch does not bridge WebSocket | Accept the fallback, or implement a dedicated WebSocket bridge later. |
 
 ---
 
